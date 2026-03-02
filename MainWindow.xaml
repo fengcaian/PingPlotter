@@ -1,0 +1,74 @@
+﻿<Window x:Class="PingPlotter.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:scott="clr-namespace:ScottPlot.WPF;assembly=ScottPlot.WPF"
+        Title="PingPlotterLite - Milestone 2" Height="700" Width="1000">
+    <Grid Margin="8">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- Top controls -->
+        <StackPanel Orientation="Horizontal" Grid.Row="0" Margin="0,0,0,8" VerticalAlignment="Center">
+            <TextBox Width="220" Text="{Binding NewTargetHost, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+            <Button Content="添加目标" Command="{Binding AddTargetCommand}" Margin="0,0,8,0"/>
+            <Button Content="开始" Command="{Binding StartCommand}" Margin="0,0,8,0"/>
+            <Button Content="停止" Command="{Binding StopCommand}" Margin="0,0,8,0"/>
+            <Button Content="导出 CSV" Command="{Binding ExportCommand}" Margin="0,0,8,0"/>
+            <TextBlock VerticalAlignment="Center" Margin="8,0,0,0">Targets:</TextBlock>
+            <TextBlock VerticalAlignment="Center" Text="{Binding Targets.Count}" FontWeight="Bold" Margin="4,0,0,0"/>
+        </StackPanel>
+
+        <!-- Main area -->
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="320"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Left: Targets list -->
+            <Border Grid.Column="0" BorderBrush="LightGray" BorderThickness="1" Padding="6" Margin="0,0,8,0">
+                <StackPanel>
+                    <TextBlock Text="目标列表" FontWeight="Bold" Margin="0,0,0,6"/>
+                    <ListBox ItemsSource="{Binding Targets}" DisplayMemberPath="HostOrIp" Height="200"/>
+                    <TextBlock Text="最近结果" FontWeight="Bold" Margin="0,12,0,6"/>
+                    <ListView ItemsSource="{Binding RecentResults}" Height="360">
+                        <ListView.View>
+                            <GridView>
+                                <GridViewColumn Header="时间" Width="140" 
+                                                DisplayMemberBinding="{Binding Timestamp, StringFormat={}{0:yyyy-MM-dd HH:mm:ss}}"/>
+                                <GridViewColumn Header="目标ID" Width="120" DisplayMemberBinding="{Binding TargetId}"/>
+                                <GridViewColumn Header="TTL" Width="50" DisplayMemberBinding="{Binding Ttl}"/>
+                                <GridViewColumn Header="RTT (ms)" Width="60" DisplayMemberBinding="{Binding RttMs}"/>
+                                <GridViewColumn Header="丢包(%)" Width="80">
+                                    <GridViewColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding LossPercent, StringFormat={}{0:F1}, TargetNullValue=0.0}" />
+                                        </DataTemplate>
+                                    </GridViewColumn.CellTemplate>
+                                </GridViewColumn>
+                                <GridViewColumn Header="主机名" Width="160">
+                                    <GridViewColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding HopName, TargetNullValue=—}" TextTrimming="CharacterEllipsis"/>
+                                        </DataTemplate>
+                                    </GridViewColumn.CellTemplate>
+                                </GridViewColumn>
+                                <GridViewColumn Header="详情" Width="200" DisplayMemberBinding="{Binding Details}"/>
+                            </GridView>
+                        </ListView.View>
+                    </ListView>
+                </StackPanel>
+            </Border>
+
+            <!-- Right: Chart -->
+            <Border Grid.Column="1" BorderBrush="LightGray" BorderThickness="1" Padding="6">
+                <StackPanel>
+                    <TextBlock Text="实时延迟曲线" FontWeight="Bold" Margin="0,0,0,6"/>
+                    <scott:WpfPlot x:Name="WpfPlot" Height="520" />
+                </StackPanel>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>
