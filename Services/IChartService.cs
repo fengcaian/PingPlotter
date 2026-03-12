@@ -1,7 +1,9 @@
-﻿namespace PingPlotter.Services;
+namespace PingPlotter.Services;
 public interface IChartService
 {
-    void Initialize(object? hostControl); // hostControl 由平台传入（ScottPlot.WpfPlot）
-    void AddPoint(string targetId, double utcMillis, double? rttMs);
+    void Initialize(object? hostControl);
+    void AddPoint(string targetId, double utcMillis, double? lossPercent);
+    void AddLatencyPoint(string targetId, double utcMillis, double latencyMs);
+    void SetDisplayMode(bool showLatency);
     void Clear();
 }

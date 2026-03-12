@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -26,6 +26,20 @@ public sealed class TracerouteService : ITracerouteService
                 var reply = await ping.SendPingAsync(target.HostOrIp, timeoutMs, new byte[32], options).ConfigureAwait(false);
                 sw.Stop();
 
+                // Determine if we got a hop response
+                bool isHop = reply.Status == IPStatus.TtlExpired ||
+                             reply.Status == IPStatus.Success ||
+                             reply.Status == IPStatus.TimedOut;
+
+                // For TtlExpired, the Address is the router that sent the ICMP error
+                // For Success, the Address is the destination
+                // For TimedOut, we have no address
+                string? hopIp = null;
+                if (reply.Status == IPStatus.TtlExpired || reply.Status == IPStatus.Success)
+                {
+                    hopIp = reply.Address?.ToString();
+                }
+
                 var result = new ProbeResult
                 {
                     TargetId = target.Id,
@@ -33,8 +47,10 @@ public sealed class TracerouteService : ITracerouteService
                     Protocol = ProbeProtocol.ICMP,
                     Ttl = ttl,
                     Success = reply.Status == IPStatus.Success,
-                    RttMs = reply.Status == IPStatus.Success ? (long?)reply.RoundtripTime : (long?)sw.ElapsedMilliseconds,
-                    RemoteIp = reply.Address?.ToString(),
+                    RttMs = reply.Status == IPStatus.Success || reply.Status == IPStatus.TtlExpired
+                        ? reply.RoundtripTime
+                        : null,
+                    RemoteIp = hopIp,
                     Details = reply.Status.ToString()
                 };
 

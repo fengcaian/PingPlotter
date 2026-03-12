@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
@@ -13,34 +13,52 @@ namespace PingPlotter.Services;
 public sealed class ScottPlotChartService : IChartService, IDisposable
 {
     private readonly Dispatcher _uiDispatcher;
-    private readonly ConcurrentDictionary<string, SeriesBuffer> _series = new();
+    private readonly ConcurrentDictionary<int, SeriesBuffer> _lossSeries = new();
+    private readonly ConcurrentDictionary<int, SeriesBuffer> _latencySeries = new();
     private readonly object _renderLock = new();
     private WpfPlot? _plot;
     private DateTime _lastRender = DateTime.MinValue;
-    private const int MaxPoints = 2000;
-    private const int MinRenderIntervalMs = 100; // 限制绘图频率，避免 UI 被刷爆
-    // 记录图表的起始时间的字段
-    private DateTime _chartStartTime = DateTime.MinValue;
-    private const int DefaultVisibleSeconds = 25;  // 默认显示25秒 (与 2.5s * 10Ticks 对齐)
-    private int _visibleSeconds = DefaultVisibleSeconds; // 当前可见秒数（可调整为配置项）
-    private DateTime _latestDataTime = DateTime.MinValue; // 记录最新数据点的时间
-    // 添加刻度管理字段
-    private readonly List<(double position, string label)> _timeTicks = new();
-    private const int MaxVisibleTicks = 10; // 最多显示的刻度数量
-    private DateTime _lastTickTime = DateTime.MinValue;
+    private const int MaxPoints = 500;
+    private const int MinRenderIntervalMs = 100;
 
-    // 采样/刻度间隔（秒），根据需求设置为 2.5
-    private const double SampleIntervalSeconds = 2.5;
+    private const int DefaultVisibleSeconds = 300;
+    private int _visibleSeconds = DefaultVisibleSeconds;
+    private DateTime _latestDataTime = DateTime.MinValue;
+
+    // Display mode: true = latency, false = loss
+    private bool _showLatency = true;
+
+    // Tooltip elements
+    private ScottPlot.Plottables.Marker? _tooltipMarker;
+    private ScottPlot.Plottables.Text? _tooltipText;
+    private bool _tooltipInitialized = false;
+
+    // Flag to prevent recursive axis limit enforcement
+    private bool _enforcingAxisLimits = false;
 
     private sealed class SeriesBuffer
     {
         public List<double> Xs { get; } = new();
         public List<double?> Ys { get; } = new();
+        public int HopNumber { get; set; }
     }
+
+    private static readonly ScottPlot.Color[] HopColors = new[]
+    {
+        ScottPlot.Color.FromHex("#1E88E5"),
+        ScottPlot.Color.FromHex("#43A047"),
+        ScottPlot.Color.FromHex("#FB8C00"),
+        ScottPlot.Color.FromHex("#E53935"),
+        ScottPlot.Color.FromHex("#8E24AA"),
+        ScottPlot.Color.FromHex("#00ACC1"),
+        ScottPlot.Color.FromHex("#FFB300"),
+        ScottPlot.Color.FromHex("#6D4C41"),
+        ScottPlot.Color.FromHex("#546E7A"),
+        ScottPlot.Color.FromHex("#D81B60"),
+    };
 
     public ScottPlotChartService()
     {
-        // 构造时通常在 UI 线程创建，但使用 Application dispatcher 更稳健
         _uiDispatcher = Dispatcher.CurrentDispatcher;
     }
 
@@ -54,7 +72,7 @@ public sealed class ScottPlotChartService : IChartService, IDisposable
             if (_plot == null) return;
             var plt = _plot.Plot;
 
-            string chineseFontName = "Microsoft YaHei UI"; // 设置为微软雅黑，否则中文乱码
+            string chineseFontName = "Microsoft YaHei UI";
             plt.Axes.Title.Label.FontName = chineseFontName;
             plt.Axes.Bottom.Label.FontName = chineseFontName;
             plt.Axes.Left.Label.FontName = chineseFontName;
@@ -63,71 +81,274 @@ public sealed class ScottPlotChartService : IChartService, IDisposable
             try
             {
                 plt.Clear();
-                plt.Title("实时 RTT (ms)");
-                plt.YLabel("RTT (ms)");
-                plt.XLabel("时间");
-                // 初始自动缩放
-                try { plt.Axes.AutoScale(); } catch { }
-                try
-                {
-                    // 显示图例 (替代旧版的 plt.Legend())
-                    plt.Legend.IsVisible = true;
-                }
-                catch { }
+                UpdateChartLabels(plt);
+                SetInitialTimeAxis(plt, DateTime.Now);
+                try { plt.Legend.IsVisible = true; } catch { }
+                SetupTooltipHandler();
+
+                // Set initial Y-axis minimum to 0
+                plt.Axes.SetLimitsY(0, 10);
+
                 _plot.Refresh();
             }
-            catch { /* 不抛，初始化尽量稳健 */ }
+            catch { }
         });
     }
 
-    public void AddPoint(string targetId, double utcMillis, double? rttMs)
+    public void SetDisplayMode(bool showLatency)
+    {
+        _showLatency = showLatency;
+        _uiDispatcher.BeginInvoke(new Action(() =>
+        {
+            try { UpdatePlot(); } catch { }
+        }));
+    }
+
+    private void UpdateChartLabels(Plot plt)
+    {
+        if (_showLatency)
+        {
+            plt.Title("Latency Over Time");
+            plt.YLabel("Latency (ms)");
+        }
+        else
+        {
+            plt.Title("Packet Loss Over Time");
+            plt.YLabel("Loss (%)");
+        }
+    }
+
+    private void SetupTooltipHandler()
     {
         if (_plot == null) return;
 
-        // 将Unix时间戳转换为本地DateTime
-        var pointTime = DateTimeOffset.FromUnixTimeMilliseconds((long)utcMillis).ToLocalTime().DateTime;
+        var plt = _plot.Plot;
+        _tooltipMarker = plt.Add.Marker(0, 0);
+        _tooltipMarker.IsVisible = false;
+        _tooltipMarker.Size = 10;
+        _tooltipMarker.Shape = MarkerShape.OpenCircle;
+        _tooltipMarker.Color = ScottPlot.Color.FromHex("#E53935");
 
-        // 更新最新数据时间
-        if (pointTime > _latestDataTime)
+        _tooltipText = plt.Add.Text("", 0, 0);
+        _tooltipText.IsVisible = false;
+        _tooltipText.LabelFontSize = 11;
+        _tooltipText.LabelFontName = "Microsoft YaHei";
+        _tooltipText.LabelBold = true;
+        _tooltipText.LabelAlignment = Alignment.LowerCenter;
+
+        _tooltipInitialized = true;
+
+        _plot.MouseMove += OnPlotMouseMove;
+        _plot.MouseLeave += OnPlotMouseLeave;
+        _plot.MouseUp += OnPlotMouseUp;
+    }
+
+    private void OnPlotMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        if (_plot == null || !_tooltipInitialized) return;
+
+        try
         {
-            _latestDataTime = pointTime;
-        }
+            var position = e.GetPosition(_plot);
+            Pixel pixel = new((float)position.X, (float)position.Y);
+            Coordinates coords = _plot.Plot.GetCoordinates(pixel);
+            double mousePosX = coords.X;
+            double mousePosY = coords.Y;
 
-        // 设置或更新图表起始时间
-        if (_chartStartTime == DateTime.MinValue)
-        {
-            _chartStartTime = pointTime;
-        }
+            var series = _showLatency ? _latencySeries : _lossSeries;
+            double minDistance = double.MaxValue;
+            int nearestHop = -1;
+            double nearestX = 0;
+            double nearestY = 0;
 
-        // 计算从起始时间开始的秒数
-        double xSeconds = (pointTime - _chartStartTime).TotalSeconds;
-
-        // === 为数据点创建刻度（内部记录，可选） ===
-        if (pointTime - _lastTickTime > TimeSpan.FromSeconds(0.5) || _timeTicks.Count == 0)
-        {
-            double tickPosition = xSeconds;
-            string tickLabel = pointTime.ToString("HH:mm:ss");
-            _timeTicks.Add((tickPosition, tickLabel));
-            _lastTickTime = pointTime;
-            if (_timeTicks.Count > MaxVisibleTicks)
+            foreach (var kv in series)
             {
-                _timeTicks.RemoveAt(0);
+                var buf = kv.Value;
+                double[] xs, ys;
+                lock (buf)
+                {
+                    if (buf.Xs.Count == 0) continue;
+                    xs = buf.Xs.ToArray();
+                    ys = buf.Ys.Select(v => v ?? 0).ToArray();
+                }
+
+                for (int i = 0; i < xs.Length; i++)
+                {
+                    // Calculate 2D distance (X scaled for time axis, Y for value)
+                    double dx = (xs[i] - mousePosX) * 86400; // Convert OADate difference to seconds
+                    double dy = ys[i] - mousePosY;
+                    double distance = Math.Sqrt(dx * dx + dy * dy);
+
+                    if (distance < minDistance)
+                    {
+                        minDistance = distance;
+                        nearestHop = buf.HopNumber;
+                        nearestX = xs[i];
+                        nearestY = ys[i];
+                    }
+                }
+            }
+
+            // Use a reasonable threshold (in combined units: seconds and ms)
+            if (nearestHop >= 0 && minDistance < 50)
+            {
+                DateTime pointTime = DateTime.FromOADate(nearestX);
+
+                // Get color for this hop (same logic as in UpdatePlot)
+                var orderedHops = series.Keys.OrderBy(k => k).ToList();
+                int colorIndex = orderedHops.IndexOf(nearestHop);
+                if (colorIndex < 0) colorIndex = 0;
+                var hopColor = HopColors[colorIndex % HopColors.Length];
+
+                _tooltipMarker!.X = nearestX;
+                _tooltipMarker.Y = nearestY;
+                _tooltipMarker.IsVisible = true;
+                _tooltipMarker.Color = hopColor;
+
+                string timeStr = pointTime.ToString("HH:mm:ss");
+                string tooltipContent = _showLatency
+                    ? $"Hop {nearestHop}\n{timeStr}\nLatency: {nearestY:F1}ms"
+                    : $"Hop {nearestHop}\n{timeStr}\nLoss: {nearestY:F1}%";
+
+                _tooltipText!.LabelText = tooltipContent;
+                _tooltipText.LabelFontColor = hopColor;
+
+                // Adjust tooltip position based on point location
+                var yAxis = _plot.Plot.Axes.Left;
+                double yRange = yAxis.Max - yAxis.Min;
+                double topThreshold = yAxis.Max - yRange * 0.2;    // Top 20%
+                double bottomThreshold = yAxis.Min + yRange * 0.2; // Bottom 20%
+
+                double tooltipY;
+                if (nearestY >= topThreshold)
+                {
+                    // Point near top: show tooltip below
+                    tooltipY = nearestY - yRange * 0.12;
+                    _tooltipText.LabelAlignment = Alignment.UpperCenter;
+                }
+                else if (nearestY <= bottomThreshold)
+                {
+                    // Point near bottom: show tooltip above
+                    tooltipY = nearestY + yRange * 0.12;
+                    _tooltipText.LabelAlignment = Alignment.LowerCenter;
+                }
+                else
+                {
+                    // Middle area: show tooltip above (default)
+                    tooltipY = nearestY + yRange * 0.08;
+                    _tooltipText.LabelAlignment = Alignment.LowerCenter;
+                }
+
+                _tooltipText.Location = new Coordinates(nearestX, tooltipY);
+                _tooltipText.IsVisible = true;
+
+                _plot.Refresh();
+            }
+            else
+            {
+                HideTooltip();
             }
         }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Tooltip error: {ex.Message}");
+        }
+    }
 
-        var buf = _series.GetOrAdd(targetId, _ => new SeriesBuffer());
+    private void OnPlotMouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        HideTooltip();
+    }
+
+    private void OnPlotMouseUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        EnforceYAxisMinimum();
+    }
+
+    private void EnforceYAxisMinimum()
+    {
+        if (_plot == null || _enforcingAxisLimits) return;
+
+        try
+        {
+            _enforcingAxisLimits = true;
+            var leftAxis = _plot.Plot.Axes.Left;
+
+            // If Y-axis minimum is below 0, force it to 0
+            if (leftAxis.Min < 0)
+            {
+                double range = leftAxis.Max - leftAxis.Min;
+                double newMax = Math.Max(range, leftAxis.Max);
+                _plot.Plot.Axes.SetLimitsY(0, newMax);
+                _plot.Refresh();
+            }
+        }
+        finally
+        {
+            _enforcingAxisLimits = false;
+        }
+    }
+
+    private void HideTooltip()
+    {
+        if (_plot == null || !_tooltipInitialized) return;
+        if (_tooltipMarker != null) _tooltipMarker.IsVisible = false;
+        if (_tooltipText != null) _tooltipText.IsVisible = false;
+        _plot.Refresh();
+    }
+
+    private void EnforceYAxisMinimum(object? sender, EventArgs e)
+    {
+        if (_plot == null || _enforcingAxisLimits) return;
+
+        try
+        {
+            _enforcingAxisLimits = true;
+            var leftAxis = _plot.Plot.Axes.Left;
+
+            // If Y-axis minimum is below 0, force it to 0
+            if (leftAxis.Min < 0)
+            {
+                double range = leftAxis.Max - leftAxis.Min;
+                leftAxis.Min = 0;
+                leftAxis.Max = Math.Max(range, leftAxis.Max);
+                _plot.Refresh();
+            }
+        }
+        finally
+        {
+            _enforcingAxisLimits = false;
+        }
+    }
+
+    private void SetInitialTimeAxis(Plot plt, DateTime rightTime)
+    {
+        DateTime leftTime = rightTime.AddSeconds(-_visibleSeconds);
+        double xMin = leftTime.ToOADate();
+        double xMax = rightTime.ToOADate();
+        plt.Axes.SetLimitsX(xMin, xMax);
+        GenerateTimeTicksByTime(plt, leftTime, rightTime);
+    }
+
+    public void AddLatencyPoint(string seriesId, double utcMillis, double latencyMs)
+    {
+        if (_plot == null) return;
+
+        int hopNumber = 0;
+        if (seriesId.StartsWith("hop_") && int.TryParse(seriesId.Substring(4), out int parsed))
+            hopNumber = parsed;
+
+        var pointTime = DateTimeOffset.FromUnixTimeMilliseconds((long)utcMillis).ToLocalTime().DateTime;
+        if (pointTime > _latestDataTime) _latestDataTime = pointTime;
+
+        double xOADate = pointTime.ToOADate();
+        var buf = _latencySeries.GetOrAdd(hopNumber, _ => new SeriesBuffer { HopNumber = hopNumber });
 
         lock (buf)
         {
-            // 移除旧数据（超过保留时间的数据）
-            int maxRetainSeconds = _visibleSeconds * 2;
-            RemoveOldData(buf, maxRetainSeconds, _chartStartTime);
-
-            // 添加新数据
-            buf.Xs.Add(xSeconds);
-            buf.Ys.Add(rttMs);
-
-            // 限制最大点数（保持不变）
+            RemoveOldData(buf);
+            buf.Xs.Add(xOADate);
+            buf.Ys.Add(latencyMs);
             if (buf.Xs.Count > MaxPoints)
             {
                 buf.Xs.RemoveRange(0, buf.Xs.Count - MaxPoints);
@@ -135,41 +356,51 @@ public sealed class ScottPlotChartService : IChartService, IDisposable
             }
         }
 
-        // 限流：避免短时间内频繁重绘
         var now = DateTime.Now;
-        if ((now - _lastRender).TotalMilliseconds < MinRenderIntervalMs)
-            return;
-
+        if ((now - _lastRender).TotalMilliseconds < MinRenderIntervalMs) return;
         _lastRender = now;
 
-        // 在 UI 线程异步触发重绘（BeginInvoke 避免阻塞调用线程）
-        _uiDispatcher.BeginInvoke(new Action(() =>
-        {
-            try { UpdatePlot(); } catch { }
-        }));
+        _uiDispatcher.BeginInvoke(new Action(() => { try { UpdatePlot(); } catch { } }));
     }
 
-    // 移除旧数据
-    private void RemoveOldData(SeriesBuffer buf, int maxRetainSeconds, DateTime chartStartTime)
+    public void AddPoint(string seriesId, double utcMillis, double? lossPercent)
+    {
+        if (_plot == null) return;
+
+        int hopNumber = 0;
+        if (seriesId.StartsWith("hop_") && int.TryParse(seriesId.Substring(4), out int parsed))
+            hopNumber = parsed;
+
+        var pointTime = DateTimeOffset.FromUnixTimeMilliseconds((long)utcMillis).ToLocalTime().DateTime;
+        if (pointTime > _latestDataTime) _latestDataTime = pointTime;
+
+        double xOADate = pointTime.ToOADate();
+        var buf = _lossSeries.GetOrAdd(hopNumber, _ => new SeriesBuffer { HopNumber = hopNumber });
+
+        lock (buf)
+        {
+            RemoveOldData(buf);
+            buf.Xs.Add(xOADate);
+            buf.Ys.Add(lossPercent);
+            if (buf.Xs.Count > MaxPoints)
+            {
+                buf.Xs.RemoveRange(0, buf.Xs.Count - MaxPoints);
+                buf.Ys.RemoveRange(0, buf.Ys.Count - MaxPoints);
+            }
+        }
+    }
+
+    private void RemoveOldData(SeriesBuffer buf)
     {
         if (buf.Xs.Count == 0) return;
+        DateTime cutoffTime = DateTime.Now.AddSeconds(-_visibleSeconds * 2);
+        double cutoffOADate = cutoffTime.ToOADate();
 
-        // 计算保留时间点（最新时间 - 保留秒数）
-        double latestX = buf.Xs.Last();
-        double cutoffX = latestX - maxRetainSeconds;
-
-        // 移除早于 cutoffX 的数据点
         int removeCount = 0;
         for (int i = 0; i < buf.Xs.Count; i++)
         {
-            if (buf.Xs[i] < cutoffX)
-            {
-                removeCount++;
-            }
-            else
-            {
-                break; // 已找到第一个保留的点
-            }
+            if (buf.Xs[i] < cutoffOADate) removeCount++;
+            else break;
         }
 
         if (removeCount > 0)
@@ -190,184 +421,149 @@ public sealed class ScottPlotChartService : IChartService, IDisposable
             try
             {
                 plt.Clear();
+                UpdateChartLabels(plt);
 
-                // 绘制每个序列
-                var orderedSeries = _series.OrderBy(kv => kv.Key);
-                System.Diagnostics.Debug.WriteLine($"绘制的序列: {orderedSeries.ToString()}");
-                foreach (var kv in orderedSeries)
+                var series = _showLatency ? _latencySeries : _lossSeries;
+
+                // Calculate Y axis range
+                double maxY = _showLatency ? 10 : 5;
+                foreach (var kv in series)
                 {
-                    var id = kv.Key;
-                    var buf = kv.Value;
+                    lock (kv.Value)
+                    {
+                        var max = kv.Value.Ys.Where(v => v.HasValue).Select(v => v!.Value).DefaultIfEmpty(0).Max();
+                        if (max > maxY) maxY = max;
+                    }
+                }
+                maxY = Math.Max(_showLatency ? 10 : 5, maxY * 1.2);
+                if (!_showLatency && maxY > 100) maxY = 100;
+
+                plt.Axes.SetLimitsY(0, maxY);
+
+                // Plot series
+                var orderedHops = series.Keys.OrderBy(k => k).ToList();
+                int colorIndex = 0;
+
+                foreach (var hopNumber in orderedHops)
+                {
+                    if (!series.TryGetValue(hopNumber, out var buf)) continue;
 
                     double[] xs, ys;
                     lock (buf)
                     {
                         if (buf.Xs.Count == 0) continue;
                         xs = buf.Xs.ToArray();
-                        ys = buf.Ys.Select(v => v ?? double.NaN).ToArray();
+                        ys = buf.Ys.Select(v => v ?? 0).ToArray();
                     }
 
-                    try
-                    {
-                        // 直接使用 AddScatter，设置 markerSize 让单点可见
-                        var scatter = plt.Add.Scatter(xs, ys);
-                        //scatter.Label = id;
-                        scatter.MarkerSize = 3;
-                        scatter.LineWidth = 1;
-                    }
-                    catch
-                    {
-                        // 如果 AddScatter 不可用（极少），尝试 AddSignal 或跳过
-                        try
-                        {
-                            var addSignal = plt.GetType().GetMethods()
-                                .FirstOrDefault(m => m.Name == "AddSignal" && m.GetParameters().Length >= 1);
-                            if (addSignal != null)
-                            {
-                                // 将 ys 转为 double[]，AddSignal 可接受 y values
-                                addSignal.Invoke(plt, new object[] { ys });
-                            }
-                        }
-                        catch { }
-                    }
+                    var scatter = plt.Add.Scatter(xs, ys);
+                    scatter.LegendText = $"Hop {hopNumber}";
+                    scatter.MarkerSize = 2;
+                    scatter.LineWidth = 1.5f;
+                    scatter.Color = HopColors[colorIndex % HopColors.Length];
+                    colorIndex++;
                 }
 
+                // Set X axis limits
+                DateTime rightTime = _latestDataTime > DateTime.MinValue ? _latestDataTime : DateTime.Now;
+                DateTime leftTime = rightTime.AddSeconds(-_visibleSeconds);
+                plt.Axes.SetLimitsX(leftTime.ToOADate(), rightTime.ToOADate());
+                GenerateTimeTicksByTime(plt, leftTime, rightTime);
 
-                // ========== 修正：固定间隔刻度（与数据点对齐、右对齐） ==========
-                try
+                try { plt.Legend.IsVisible = true; } catch { }
+                try { plt.Legend.Alignment = Alignment.UpperRight; } catch { }
+
+                plt.Grid.MajorLineColor = Colors.Gray.WithAlpha(0.2);
+                plt.Grid.MinorLineColor = Colors.LightGray.WithAlpha(0.1);
+
+                // Re-add tooltip
+                if (_tooltipInitialized)
                 {
-                    System.Diagnostics.Debug.WriteLine($"=== UpdatePlot 开始 ===");
+                    _tooltipMarker = plt.Add.Marker(0, 0);
+                    _tooltipMarker.IsVisible = false;
+                    _tooltipMarker.Size = 10;
+                    _tooltipMarker.Shape = MarkerShape.OpenCircle;
+                    _tooltipMarker.Color = ScottPlot.Color.FromHex("#E53935");
 
-                    // 1. 确定当前可见的时间窗口
-                    if (_latestDataTime == DateTime.MinValue)
-                    {
-                        System.Diagnostics.Debug.WriteLine("没有数据，跳过刻度设置");
-                        try { plt.Axes.AutoScale(); } catch { }
-                        _plot.Refresh();
-                        return;
-                    }
-
-                    // 计算窗口的开始和结束时间（秒）
-                    double windowEndSeconds = (_latestDataTime - _chartStartTime).TotalSeconds;
-                    double windowStartSeconds = windowEndSeconds - _visibleSeconds;
-                    windowStartSeconds = Math.Max(0, windowStartSeconds);
-
-                    // 2. 设置X轴显示范围（固定窗口大小）
-                    plt.Axes.SetLimitsX(windowStartSeconds, windowEndSeconds);
-                    System.Diagnostics.Debug.WriteLine($"设置X轴范围: {windowStartSeconds:F2} ~ {windowEndSeconds:F2}");
-
-                    // 3. 生成固定间隔的刻度（以最新点为右端对齐，间隔 = SampleIntervalSeconds）
-                    double tickInterval = SampleIntervalSeconds;
-                    // 期望刻度数（包含左右端），上限由 MaxVisibleTicks 控制
-                    int desiredTicks = Math.Min(MaxVisibleTicks, (int)Math.Ceiling(_visibleSeconds / tickInterval) + 1);
-                    var tickPositions = new List<double>();
-                    var tickLabels = new List<string>();
-
-                    // 将最后一个刻度对齐到 tickInterval 的倍数（靠近 windowEndSeconds）
-                    double lastTick = Math.Round(windowEndSeconds / tickInterval) * tickInterval;
-                    // 如果 Round 后大于 windowEndSeconds，向下调整一个间隔，确保最后刻度不超出右端
-                    if (lastTick > windowEndSeconds + 1e-6) lastTick -= tickInterval;
-
-                    double firstTick = lastTick - (desiredTicks - 1) * tickInterval;
-
-                    // 生成刻度，并只保留窗口内的刻度
-                    for (int i = 0; i < desiredTicks; i++)
-                    {
-                        double t = firstTick + i * tickInterval;
-                        if (t < windowStartSeconds - 1e-6 || t > windowEndSeconds + 1e-6) continue;
-                        tickPositions.Add(t);
-                        DateTime tickTime = _chartStartTime.AddSeconds(t);
-                        tickLabels.Add(tickTime.ToString("HH:mm:ss"));
-                    }
-
-                    System.Diagnostics.Debug.WriteLine($"生成刻度: {tickPositions.Count}个 (间隔{tickInterval}秒)");
-                    if (tickPositions.Count > 0)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"刻度范围: {tickPositions.First():F2} ~ {tickPositions.Last():F2}");
-                        System.Diagnostics.Debug.WriteLine($"时间范围: {tickLabels.First()} ~ {tickLabels.Last()}");
-                    }
-
-                    // 4. 应用刻度
-                    if (tickPositions.Count >= 1)
-                    {
-                        try
-                        {
-                            var manualTicks = new ScottPlot.TickGenerators.NumericManual(
-                                tickPositions.ToArray()!,
-                                tickLabels.ToArray()!
-                            );
-                            plt.Axes.Bottom.TickGenerator = manualTicks;
-                            System.Diagnostics.Debug.WriteLine("✓ 应用固定间隔刻度（右对齐）");
-                        }
-                        catch (Exception ex)
-                        {
-                            System.Diagnostics.Debug.WriteLine($"✗ 手动刻度失败: {ex.Message}");
-                            plt.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericAutomatic();
-                        }
-                    }
-                    else
-                    {
-                        // 窗口内没有完整刻度时，使用自动刻度
-                        plt.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericAutomatic();
-                    }
-
-                    // 5. 设置刻度线样式
-                    plt.Axes.Bottom.MajorTickStyle.Color = Colors.Black;
-                    plt.Axes.Bottom.MajorTickStyle.Width = 1;
-                    plt.Axes.Bottom.MajorTickStyle.Length = 6;
-
-                    // 6. 设置刻度标签样式
-                    plt.Axes.Bottom.TickLabelStyle.FontSize = 10;
-                    plt.Axes.Bottom.TickLabelStyle.Bold = false;
-                    plt.Axes.Bottom.TickLabelStyle.FontName = "Microsoft YaHei";
-                    plt.Axes.Bottom.TickLabelStyle.IsVisible = true;
-
-                    // 7. 确保Y轴自动缩放
-                    plt.Axes.AutoScaleY();
-
-                    // 8. 添加网格线
-                    plt.Grid.MajorLineColor = Colors.Gray.WithAlpha(0.2);
-                    plt.Grid.MinorLineColor = Colors.LightGray.WithAlpha(0.1);
-
-                    System.Diagnostics.Debug.WriteLine($"=== UpdatePlot 结束 ===");
+                    _tooltipText = plt.Add.Text("", 0, 0);
+                    _tooltipText.IsVisible = false;
+                    _tooltipText.LabelFontSize = 11;
+                    _tooltipText.LabelFontName = "Microsoft YaHei";
+                    _tooltipText.LabelBold = true;
+                    _tooltipText.LabelAlignment = Alignment.LowerCenter;
                 }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"设置刻度失败: {ex.Message}");
-                    try { plt.Axes.AutoScale(); } catch { }
-                }
-                // ========== 修正结束 ==========
 
-
-
-                // 强制刷新控件
-                try { _plot.Refresh(); } catch { _plot.InvalidateVisual(); }
+                _plot.Refresh();
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"ScottPlotChartService.UpdatePlot error: {ex.GetType().Name} {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"UpdatePlot error: {ex.Message}");
             }
         }
     }
 
+    private void GenerateTimeTicksByTime(Plot plt, DateTime leftTime, DateTime rightTime)
+    {
+        try
+        {
+            var tickPositions = new List<double>();
+            var tickLabels = new List<string>();
+
+            DateTime firstTick = leftTime.Date.AddHours(leftTime.Hour).AddMinutes(leftTime.Minute);
+            if (firstTick < leftTime) firstTick = firstTick.AddMinutes(1);
+
+            DateTime tickTime = firstTick;
+            while (tickTime <= rightTime)
+            {
+                if (tickTime >= leftTime)
+                {
+                    tickPositions.Add(tickTime.ToOADate());
+                    tickLabels.Add(tickTime.ToString("HH:mm"));
+                }
+                tickTime = tickTime.AddMinutes(1);
+            }
+
+            if (tickPositions.Count > 0)
+            {
+                var manualTicks = new ScottPlot.TickGenerators.NumericManual(
+                    tickPositions.ToArray(),
+                    tickLabels.ToArray()
+                );
+                plt.Axes.Bottom.TickGenerator = manualTicks;
+                plt.Axes.Bottom.TickLabelStyle.FontSize = 10;
+                plt.Axes.Bottom.TickLabelStyle.FontName = "Microsoft YaHei";
+            }
+        }
+        catch { }
+    }
+
     public void Clear()
     {
-        _series.Clear();
-        _chartStartTime = DateTime.MinValue;
-        _timeTicks.Clear(); // 新增：清除所有刻度
-        _lastTickTime = DateTime.MinValue;
+        _lossSeries.Clear();
+        _latencySeries.Clear();
+        _latestDataTime = DateTime.MinValue;
 
         _uiDispatcher.Invoke(() =>
         {
             if (_plot == null) return;
-            _plot.Plot.Clear();
-            try { _plot.Plot.Axes.AutoScale(); } catch { }
+            var plt = _plot.Plot;
+            plt.Clear();
+            UpdateChartLabels(plt);
+            try { plt.Axes.SetLimitsY(0, 10); } catch { }
+            SetInitialTimeAxis(plt, DateTime.Now);
+            SetupTooltipHandler();
             _plot.Refresh();
         });
     }
 
     public void Dispose()
     {
+        if (_plot != null)
+        {
+            _plot.MouseMove -= OnPlotMouseMove;
+            _plot.MouseLeave -= OnPlotMouseLeave;
+            _plot.MouseUp -= OnPlotMouseUp;
+        }
         Clear();
         _plot = null;
     }

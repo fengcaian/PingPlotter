@@ -1,73 +1,111 @@
-﻿<Window x:Class="PingPlotter.MainWindow"
+<Window x:Class="PingPlotter.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:scott="clr-namespace:ScottPlot.WPF;assembly=ScottPlot.WPF"
-        Title="PingPlotterLite - Milestone 2" Height="700" Width="1000">
+        Title="PingPlotter - 网络路径追踪" Height="700" Width="1000">
     <Grid Margin="8">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
         <!-- Top controls -->
         <StackPanel Orientation="Horizontal" Grid.Row="0" Margin="0,0,0,8" VerticalAlignment="Center">
-            <TextBox Width="220" Text="{Binding NewTargetHost, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
-            <Button Content="添加目标" Command="{Binding AddTargetCommand}" Margin="0,0,8,0"/>
-            <Button Content="开始" Command="{Binding StartCommand}" Margin="0,0,8,0"/>
-            <Button Content="停止" Command="{Binding StopCommand}" Margin="0,0,8,0"/>
-            <Button Content="导出 CSV" Command="{Binding ExportCommand}" Margin="0,0,8,0"/>
-            <TextBlock VerticalAlignment="Center" Margin="8,0,0,0">Targets:</TextBlock>
-            <TextBlock VerticalAlignment="Center" Text="{Binding Targets.Count}" FontWeight="Bold" Margin="4,0,0,0"/>
+            <TextBlock Text="目标主机:" VerticalAlignment="Center" Margin="0,0,4,0"/>
+            <TextBox Width="180" Text="{Binding NewTargetHost, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+            <TextBlock Text="间隔(ms):" VerticalAlignment="Center" Margin="0,0,4,0"/>
+            <TextBox Width="60" Text="{Binding IntervalMs, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+            <Button Content="开始" Command="{Binding StartCommand}" Margin="0,0,8,0" Padding="8,2"/>
+            <Button Content="停止" Command="{Binding StopCommand}" Margin="0,0,8,0" Padding="8,2"/>
+            <Button Content="导出 CSV" Command="{Binding ExportCommand}" Margin="0,0,8,0" Padding="8,2"/>
         </StackPanel>
 
-        <!-- Main area -->
-        <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="320"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
+        <!-- Hop table -->
+        <DataGrid Grid.Row="1" ItemsSource="{Binding Hops}"
+                  AutoGenerateColumns="False"
+                  CanUserAddRows="False"
+                  IsReadOnly="True"
+                  Height="250"
+                  Margin="0,0,0,8">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Hop" Binding="{Binding Ttl}" Width="50"/>
+                <DataGridTextColumn Header="IP" Binding="{Binding Ip}" Width="130"/>
+                <DataGridTextColumn Header="Name" Binding="{Binding Hostname}" Width="180"/>
+                <DataGridTextColumn Header="Avg" Binding="{Binding AvgRtt, StringFormat={}{0:F1}ms}" Width="70"/>
+                <DataGridTextColumn Header="Min" Binding="{Binding MinRtt, StringFormat={}{0:F1}ms}" Width="70"/>
+                <DataGridTextColumn Header="Cur" Binding="{Binding CurRtt, StringFormat={}{0:F1}ms}" Width="70"/>
+                <DataGridTextColumn Header="PL%" Binding="{Binding LossPercent, StringFormat={}{0:F1}%}" Width="60"/>
+                <DataGridTemplateColumn Header="Latency" Width="*">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <scott:WpfPlot Width="200" Height="40"
+                                           Loaded="HopSparkline_Loaded"
+                                           Tag="{Binding}"/>
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+            </DataGrid.Columns>
+        </DataGrid>
 
-            <!-- Left: Targets list -->
-            <Border Grid.Column="0" BorderBrush="LightGray" BorderThickness="1" Padding="6" Margin="0,0,8,0">
-                <StackPanel>
-                    <TextBlock Text="目标列表" FontWeight="Bold" Margin="0,0,0,6"/>
-                    <ListBox ItemsSource="{Binding Targets}" DisplayMemberPath="HostOrIp" Height="200"/>
-                    <TextBlock Text="最近结果" FontWeight="Bold" Margin="0,12,0,6"/>
-                    <ListView ItemsSource="{Binding RecentResults}" Height="360">
-                        <ListView.View>
-                            <GridView>
-                                <GridViewColumn Header="时间" Width="140" 
-                                                DisplayMemberBinding="{Binding Timestamp, StringFormat={}{0:yyyy-MM-dd HH:mm:ss}}"/>
-                                <GridViewColumn Header="目标ID" Width="120" DisplayMemberBinding="{Binding TargetId}"/>
-                                <GridViewColumn Header="TTL" Width="50" DisplayMemberBinding="{Binding Ttl}"/>
-                                <GridViewColumn Header="RTT (ms)" Width="60" DisplayMemberBinding="{Binding RttMs}"/>
-                                <GridViewColumn Header="丢包(%)" Width="80">
-                                    <GridViewColumn.CellTemplate>
-                                        <DataTemplate>
-                                            <TextBlock Text="{Binding LossPercent, StringFormat={}{0:F1}, TargetNullValue=0.0}" />
-                                        </DataTemplate>
-                                    </GridViewColumn.CellTemplate>
-                                </GridViewColumn>
-                                <GridViewColumn Header="主机名" Width="160">
-                                    <GridViewColumn.CellTemplate>
-                                        <DataTemplate>
-                                            <TextBlock Text="{Binding HopName, TargetNullValue=—}" TextTrimming="CharacterEllipsis"/>
-                                        </DataTemplate>
-                                    </GridViewColumn.CellTemplate>
-                                </GridViewColumn>
-                                <GridViewColumn Header="详情" Width="200" DisplayMemberBinding="{Binding Details}"/>
-                            </GridView>
-                        </ListView.View>
-                    </ListView>
-                </StackPanel>
-            </Border>
+        <!-- Bottom chart with toggle buttons -->
+        <Grid Grid.Row="2">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
 
-            <!-- Right: Chart -->
-            <Border Grid.Column="1" BorderBrush="LightGray" BorderThickness="1" Padding="6">
-                <StackPanel>
-                    <TextBlock Text="实时延迟曲线" FontWeight="Bold" Margin="0,0,0,6"/>
-                    <scott:WpfPlot x:Name="WpfPlot" Height="520" />
+            <!-- Header with toggle buttons -->
+            <Grid Grid.Row="0" Margin="0,0,0,4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- Chart title -->
+                <TextBlock Grid.Column="0" Text="{Binding ChartTitle}" FontWeight="Bold" VerticalAlignment="Center"/>
+
+                <!-- Toggle buttons -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal">
+                    <Button Content="延迟"
+                            Command="{Binding ShowLatencyCommand}"
+                            Width="60" Margin="0,0,4,0">
+                        <Button.Style>
+                            <Style TargetType="Button">
+                                <Setter Property="Background" Value="#F0F0F0"/>
+                                <Setter Property="Foreground" Value="Black"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsLatencyMode}" Value="True">
+                                        <Setter Property="Background" Value="#1E88E5"/>
+                                        <Setter Property="Foreground" Value="White"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Button.Style>
+                    </Button>
+                    <Button Content="丢包率"
+                            Command="{Binding ShowLossCommand}"
+                            Width="60">
+                        <Button.Style>
+                            <Style TargetType="Button">
+                                <Setter Property="Background" Value="#F0F0F0"/>
+                                <Setter Property="Foreground" Value="Black"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsLatencyMode}" Value="False">
+                                        <Setter Property="Background" Value="#1E88E5"/>
+                                        <Setter Property="Foreground" Value="White"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Button.Style>
+                    </Button>
                 </StackPanel>
+            </Grid>
+
+            <!-- Chart -->
+            <Border Grid.Row="1" BorderBrush="LightGray" BorderThickness="1">
+                <scott:WpfPlot x:Name="WpfPlot"/>
             </Border>
         </Grid>
     </Grid>

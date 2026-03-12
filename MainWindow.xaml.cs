@@ -1,8 +1,13 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
+using PingPlotter.Models;
 using PingPlotter.Services;
 using PingPlotter.ViewModels;
+using ScottPlot;
+using ScottPlot.WPF;
 
 namespace PingPlotter;
 public partial class MainWindow : Window
@@ -13,7 +18,10 @@ public partial class MainWindow : Window
     private readonly ScottPlotChartService _chartService;
     private readonly ConcurrencyService _concurrency;
     private readonly TracerouteService _traceroute;
-    private readonly PcapProbeService _pcapService; // 新增
+    private readonly PcapProbeService _pcapService;
+
+    // Store sparkline plots for each hop
+    private readonly Dictionary<int, WpfPlot> _sparklinePlots = new();
 
     public MainWindow()
     {
@@ -31,7 +39,7 @@ public partial class MainWindow : Window
         _chartService = new ScottPlotChartService();
         _concurrency = new ConcurrencyService(5);
         _traceroute = new TracerouteService();
-    _pcap_service: _pcapService = new PcapProbeService();
+        _pcapService = new PcapProbeService();
 
         _vm = new MainViewModel(_persistence, _csvExport, _chartService, _traceroute, _concurrency, _pcapService);
         DataContext = _vm;
@@ -63,6 +71,69 @@ public partial class MainWindow : Window
         catch
         {
             try { _vm.Dispose(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Initialize sparkline plot for each hop row
+    /// </summary>
+    private void HopSparkline_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not WpfPlot wpfPlot || wpfPlot.Tag is not HopInfo hopInfo)
+            return;
+
+        var plt = wpfPlot.Plot;
+        plt.Clear();
+
+        // Set fixed Y range for latency (0-200ms typical)
+        plt.Axes.SetLimitsY(0, 200);
+
+        // Subscribe to HopInfo changes for updates
+        hopInfo.PropertyChanged += (s, args) =>
+        {
+            if (args.PropertyName == nameof(HopInfo.CurRtt))
+            {
+                Dispatcher.Invoke(() => UpdateSparkline(wpfPlot, hopInfo));
+            }
+        };
+
+        // Initial render
+        UpdateSparkline(wpfPlot, hopInfo);
+    }
+
+    private void UpdateSparkline(WpfPlot wpfPlot, HopInfo hopInfo)
+    {
+        try
+        {
+            var plt = wpfPlot.Plot;
+            plt.Clear();
+
+            if (hopInfo.RttHistory.Count > 0)
+            {
+                double[] xs = new double[hopInfo.RttHistory.Count];
+                double[] ys = new double[hopInfo.RttHistory.Count];
+
+                for (int i = 0; i < hopInfo.RttHistory.Count; i++)
+                {
+                    xs[i] = i;
+                    ys[i] = hopInfo.RttHistory[i];
+                }
+
+                var scatter = plt.Add.Scatter(xs, ys);
+                scatter.LineWidth = 1;
+                scatter.MarkerSize = 0;
+                scatter.Color = ScottPlot.Color.FromHex("#1E88E5");
+
+                // Dynamic Y axis based on data
+                double maxY = Math.Max(10, hopInfo.RttHistory.Max() * 1.2);
+                plt.Axes.SetLimitsY(0, maxY);
+            }
+
+            wpfPlot.Refresh();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Sparkline update error: {ex.Message}");
         }
     }
 }

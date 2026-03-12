@@ -24,6 +24,27 @@ public sealed class PingProbeService : IProbeService
         }
     }
 
+    /// <summary>
+    /// Single ping probe - returns RTT and success status
+    /// </summary>
+    public async Task<(long? RttMs, bool Success)> ProbeAsync(string hostOrIp, int timeoutMs = 2000)
+    {
+        using var ping = new Ping();
+        try
+        {
+            var reply = await ping.SendPingAsync(hostOrIp, timeoutMs).ConfigureAwait(false);
+            if (reply.Status == IPStatus.Success)
+            {
+                return (reply.RoundtripTime, true);
+            }
+            return (null, false);
+        }
+        catch
+        {
+            return (null, false);
+        }
+    }
+
     public Task StartAsync(ProbeTarget target, ChannelWriter<ProbeResult> output, CancellationToken token)
     {
         if (target is null) throw new ArgumentNullException(nameof(target));
